@@ -64,26 +64,102 @@ function Test-UnchangedSkill($directory, $source) {
 }
 
 function Test-InstallerCheckout {
+    $problems = @()
+
     # Do not let a locally edited source serve as the reference for deleting a skill.
-    Get-PlainTree ([IO.DirectoryInfo]$repo) | Out-Null
-    function Invoke-CheckoutGit([string[]]$arguments) {
-        $result = & git --no-optional-locks -c core.fsmonitor=false -C $repo @arguments
-        if ($LASTEXITCODE -ne 0) { throw "Cannot verify checkout; leaving it at $repo" }
-        $result
+    try {
+        Get-PlainTree ([IO.DirectoryInfo]$repo) | Out-Null
+    } catch {
+        $problems += $_.Exception.Message
     }
-    if (-not [IO.Directory]::Exists((Join-Path $repo '.git'))) { return $false }
-    $refs = @(Invoke-CheckoutGit @('for-each-ref','--format=%(refname)'))
-    return (
-        (Invoke-CheckoutGit @('remote','get-url','origin')) -eq 'https://github.com/SkylineCommunications/.github-private.git' -and
-        [IO.Path]::GetFullPath((Invoke-CheckoutGit @('rev-parse','--show-toplevel'))) -eq $repo -and
-        -not (Invoke-CheckoutGit @('status','--porcelain','--ignored','--untracked-files=all')) -and
-        $refs -contains 'refs/remotes/origin/main' -and
-        -not ($refs -like 'refs/heads/*' | Where-Object { $_ -ne 'refs/heads/main' }) -and
-        @(Invoke-CheckoutGit @('remote')).Count -eq 1 -and
-        @((Invoke-CheckoutGit @('worktree','list','--porcelain')) -like 'worktree *').Count -eq 1 -and
-        -not (Invoke-CheckoutGit @('rev-list','--all','HEAD','--not','--remotes=origin')) -and
-        -not (Invoke-CheckoutGit @('stash','list'))
-    )
+
+    if (-not [IO.Directory]::Exists((Join-Path $repo '.git'))) {
+        $problems += 'The directory is not a Git checkout.'
+        return [pscustomobject]@{
+            Valid = $false
+            Problems = $problems
+        }
+    }
+
+    function Invoke-CheckoutGit([string[]]$arguments) {
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $result = & git --no-optional-locks -c core.fsmonitor=false -C $repo @arguments 2>&1
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($exitCode -ne 0) {
+            throw "git $($arguments -join ' ') failed with exit code $exitCode`: $($result -join ' ')"
+        }
+        $result | ForEach-Object { "$_" }
+    }
+
+    try {
+        $origin = Invoke-CheckoutGit @('remote','get-url','origin')
+        $topLevel = Invoke-CheckoutGit @('rev-parse','--show-toplevel')
+        $status = @(Invoke-CheckoutGit @('status','--porcelain','--untracked-files=all'))
+        $refs = @(Invoke-CheckoutGit @('for-each-ref','--format=%(refname)'))
+        $remotes = @(Invoke-CheckoutGit @('remote'))
+        $worktrees = @((Invoke-CheckoutGit @('worktree','list','--porcelain')) -like 'worktree *')
+        $head = Invoke-CheckoutGit @('rev-parse','HEAD')
+        $originMain = Invoke-CheckoutGit @('rev-parse','refs/remotes/origin/main')
+        $stashes = @(Invoke-CheckoutGit @('stash','list'))
+        $fetchHead = $null
+        $fetchHeadPath = Join-Path $repo '.git\FETCH_HEAD'
+        if ([IO.File]::Exists($fetchHeadPath)) {
+            foreach ($line in [IO.File]::ReadAllLines($fetchHeadPath)) {
+                $match = [regex]::Match($line, '^([0-9a-fA-F]{40,64})\s')
+                if ($match.Success) {
+                    $fetchHead = $match.Groups[1].Value
+                    break
+                }
+            }
+        }
+    } catch {
+        $problems += "Git could not verify the checkout: $($_.Exception.Message)"
+        return [pscustomobject]@{
+            Valid = $false
+            Problems = $problems
+        }
+    }
+
+    if ($origin -ne 'https://github.com/SkylineCommunications/.github-private.git') {
+        $problems += 'The origin remote is not the expected Skyline skills repository.'
+    }
+    if ([IO.Path]::GetFullPath($topLevel) -ne $repo) {
+        $problems += 'The directory is not the Git worktree root.'
+    }
+    if ($status.Count -gt 0) {
+        $sample = @($status | Select-Object -First 5) -join '; '
+        $suffix = if ($status.Count -gt 5) { "; and $($status.Count - 5) more" } else { '' }
+        $problems += "The worktree has tracked or untracked changes: $sample$suffix."
+    }
+    if ($refs -notcontains 'refs/remotes/origin/main') {
+        $problems += 'The origin/main remote-tracking branch is missing.'
+    }
+    $unexpectedBranches = @($refs -like 'refs/heads/*' | Where-Object { $_ -ne 'refs/heads/main' })
+    if ($unexpectedBranches.Count -gt 0) {
+        $problems += "Unexpected local branches exist: $($unexpectedBranches -join ', ')."
+    }
+    if ($remotes.Count -ne 1 -or $remotes -notcontains 'origin') {
+        $problems += "Expected only the origin remote, found: $($remotes -join ', ')."
+    }
+    if ($worktrees.Count -ne 1) {
+        $problems += "Expected one worktree, found $($worktrees.Count)."
+    }
+    if ($head -ne $originMain -and ($null -eq $fetchHead -or $head -ne $fetchHead)) {
+        $problems += 'The checked-out commit was not created by the Skyline installer fetch.'
+    }
+    if ($stashes.Count -gt 0) {
+        $problems += "The checkout contains $($stashes.Count) stash entry or entries."
+    }
+
+    return [pscustomobject]@{
+        Valid = $problems.Count -eq 0
+        Problems = $problems
+    }
 }
 
 foreach ($path in @($HOME, $copilot, $sync, $skills, $repo, (Join-Path $repo 'skills'), $manifest)) {
@@ -111,9 +187,16 @@ $active = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='
         $_.CommandLine.IndexOf($launcher, [StringComparison]::OrdinalIgnoreCase) -ge 0) }
 if ($active) { throw 'A process may still be using the sync files. No files removed; retry after it exits.' }
 
-$verifiedCheckout = [IO.Directory]::Exists($repo) -and (Test-InstallerCheckout)
+$checkoutStatus = if ([IO.Directory]::Exists($repo)) { Test-InstallerCheckout }
+$verifiedCheckout = $null -ne $checkoutStatus -and $checkoutStatus.Valid
 if ([IO.Directory]::Exists($repo) -and -not $verifiedCheckout) {
-    Write-Warning "Leaving unrecognized or locally changed checkout, skills and sync state: $repo"
+    $reasons = @($checkoutStatus.Problems | ForEach-Object { "  - $_" }) -join "`n"
+    Write-Warning @"
+Leaving unrecognized or locally changed checkout, skills and sync state: $repo
+$reasons
+No files were removed. Review the checkout before deleting it or rerunning the installer:
+  git -C "$repo" status --untracked-files=all
+"@
     return
 }
 
