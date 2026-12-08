@@ -12,6 +12,20 @@ $launcher = Join-Path $sync 'Run-SkylineCopilotSkillsSyncHidden.vbs'
 $taskName = 'Skyline Copilot Skills Sync'
 $marker = '.skyline-copilot-managed'
 
+# Invoke-Expression does not create the $PSCmdlet supplied by direct script execution.
+$scriptCmdlet = $PSCmdlet
+
+function Test-SkylineShouldProcess($target, $action) {
+    if ($null -ne $scriptCmdlet) {
+        return $scriptCmdlet.ShouldProcess($target, $action)
+    }
+    if ($WhatIfPreference) {
+        Write-Host "What if: Performing the operation `"$action`" on target `"$target`"."
+        return $false
+    }
+    return $true
+}
+
 function Assert-NotLink($item) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Leaving linked path untouched: $($item.FullName)"
@@ -82,7 +96,7 @@ if ($task) {
     $action = @($task.Actions)[0]
     if (@($task.Actions).Count -eq 1 -and $action.Execute -and $action.Execute.Trim('"') -eq (Join-Path $env:SystemRoot 'System32\wscript.exe') -and
         $action.Arguments -in @($launcher, "`"$launcher`"")) {
-        if ($PSCmdlet.ShouldProcess("\$taskName", 'Unregister Skyline sync task')) {
+        if (Test-SkylineShouldProcess "\$taskName" 'Unregister Skyline sync task') {
             Unregister-ScheduledTask -InputObject $task -Confirm:$false
         } elseif (-not $WhatIfPreference) { return }
     } else {
@@ -129,7 +143,7 @@ if ([IO.Directory]::Exists($skills)) {
             if (-not (Test-UnchangedSkill $dir (Join-Path (Join-Path $repo 'skills') $dir.Name))) {
                 throw "Leaving changed or unverifiable skill: $($dir.FullName)"
             }
-            if ($PSCmdlet.ShouldProcess($dir.FullName, 'Remove unchanged Skyline skill')) {
+            if (Test-SkylineShouldProcess $dir.FullName 'Remove unchanged Skyline skill') {
                 Remove-Item -LiteralPath $dir.FullName -Recurse -Force -Confirm:$false
             } elseif (-not $WhatIfPreference) { $retainState = $true }
         } catch {
@@ -143,7 +157,7 @@ if ($retainState) { Write-Warning 'Keeping sync state for inspection or retry.';
 if (-not [IO.Directory]::Exists($sync)) { return }
 
 if ($verifiedCheckout) {
-    if ($PSCmdlet.ShouldProcess($repo, 'Remove verified Skyline checkout')) {
+    if (Test-SkylineShouldProcess $repo 'Remove verified Skyline checkout') {
         Remove-Item -LiteralPath $repo -Recurse -Force -Confirm:$false
     }
 }
@@ -181,10 +195,10 @@ foreach ($file in ([IO.DirectoryInfo]$sync).GetFiles()) {
                 -not (Select-String -LiteralPath $file.FullName -Pattern '^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ' -NotMatch -Quiet)
         }
     if (-not $owned) { Write-Warning "Leaving unverified sync file: $($file.FullName)"; continue }
-    if ($PSCmdlet.ShouldProcess($file.FullName, 'Remove Skyline sync file')) {
+    if (Test-SkylineShouldProcess $file.FullName 'Remove Skyline sync file') {
         Remove-Item -LiteralPath $file.FullName -Force -Confirm:$false
     }
 }
-if (([IO.DirectoryInfo]$sync).GetFileSystemInfos().Count -eq 0 -and $PSCmdlet.ShouldProcess($sync, 'Remove empty sync directory')) {
+if (([IO.DirectoryInfo]$sync).GetFileSystemInfos().Count -eq 0 -and (Test-SkylineShouldProcess $sync 'Remove empty sync directory')) {
     [IO.Directory]::Delete($sync, $false)
 }
